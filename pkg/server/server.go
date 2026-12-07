@@ -555,24 +555,17 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 				instDataPublisher(inst.GetUuid(), inst.GetData())
 			} else {
 				log.Debug("Instance active")
-				if !inst.GetData()["creation_notification"].GetBoolValue() {
-					networking, ok := inst.GetState().GetMeta()["networking"]
-					if ok {
-						networkingValue := networking.GetStructValue().AsMap()
-						_, ok := networkingValue["public"].([]interface{})
-						if ok {
-							price := getInstancePrice(inst)
-							go s.HandlePublishEvents(ctx, &epb.Event{
-								Uuid: inst.GetUuid(),
-								Key:  "instance_created",
-								Data: map[string]*structpb.Value{
-									"price": structpb.NewNumberValue(price),
-								},
-							})
-							inst.Data["creation_notification"] = structpb.NewBoolValue(true)
-							go datas.DataPublisher(datas.POST_INST_DATA)(inst.Uuid, inst.Data)
-						}
-					}
+				if instanceReadyForCreationNotice(inst) {
+					price := getInstancePrice(inst)
+					go s.HandlePublishEvents(ctx, &epb.Event{
+						Uuid: inst.GetUuid(),
+						Key:  "instance_created",
+						Data: map[string]*structpb.Value{
+							"price": structpb.NewNumberValue(price),
+						},
+					})
+					inst.Data["creation_notification"] = structpb.NewBoolValue(true)
+					go datas.DataPublisher(datas.POST_INST_DATA)(inst.Uuid, inst.Data)
 				}
 				_, err = actions.StatusesClient(client, inst, inst.Data, &ipb.InvokeResponse{Result: true})
 				if err != nil {
@@ -623,4 +616,27 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 
 	log.Info("Routine Done", zap.String("sp", sp.GetUuid()))
 	return &pb.MonitoringResponse{}, nil
+}
+
+// instanceReadyForCreationNotice reports whether the activation email can be sent.
+// The decision uses the state already stored on the instance. StatusesClient writes
+// a newer snapshot after this check, and the mailer reads the saved state again.
+func instanceReadyForCreationNotice(inst *ipb.Instance) bool {
+	if inst.GetData()["creation_notification"].GetBoolValue() {
+		return false
+	}
+	if inst.GetState().GetState() != stpb.NoCloudState_RUNNING {
+		return false
+	}
+	public, ok := inst.GetState().GetMeta()["networking"].GetStructValue().AsMap()["public"].([]interface{})
+	if !ok {
+		return false
+	}
+	for _, item := range public {
+		ip, isString := item.(string)
+		if isString && strings.TrimSpace(ip) != "" {
+			return true
+		}
+	}
+	return false
 }
