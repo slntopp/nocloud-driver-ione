@@ -17,6 +17,7 @@ package one
 
 import (
 	"errors"
+
 	"github.com/OpenNebula/one/src/oca/go/src/goca/parameters"
 
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/shared"
@@ -191,7 +192,12 @@ func (c *ONeClient) InstantiateTemplateHelper(instance *pb.Instance, ig *pb.Inst
 	}
 	data[DATA_VM_ID] = structpb.NewNumberValue(float64(vmid))
 
-	instance.Data = data
+	if instance.Data == nil {
+		instance.Data = map[string]*structpb.Value{}
+	}
+	for key, value := range data {
+		instance.Data[key] = value
+	}
 	return vmid, nil
 }
 
