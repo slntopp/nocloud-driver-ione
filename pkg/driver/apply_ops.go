@@ -117,6 +117,17 @@ func (c *ONeClient) applyCompute(vmid int, inst *ipb.Instance, op ops.Op) (bool,
 	return true, nil
 }
 
+func diskResizeReady(st vm.State, lcm vm.LCMState) bool {
+	switch st {
+	case vm.Poweroff:
+		return lcm == vm.LcmInit
+	case vm.Active:
+		return lcm == vm.Running
+	default:
+		return false
+	}
+}
+
 func (c *ONeClient) applyDisk(vmid int, inst *ipb.Instance) (bool, error) {
 	vmc := c.ctrl.VM(vmid)
 	want := int(inst.Resources["drive_size"].GetNumberValue())
@@ -127,6 +138,11 @@ func (c *ONeClient) applyDisk(vmid int, inst *ipb.Instance) (bool, error) {
 					zap.Int("have", have), zap.Int("want", want), zap.Int("vmid", vmid))
 				return true, nil
 			}
+		}
+		if st, lcm, serr := VM.State(); serr == nil && !diskResizeReady(st, lcm) {
+			c.log.Debug("disk resize waits for a stable VM state",
+				zap.Int("vmid", vmid), zap.String("state", st.String()), zap.String("lcm", lcm.String()))
+			return false, nil
 		}
 	}
 	err := vmc.Disk(0).Resize(strconv.Itoa(want))
