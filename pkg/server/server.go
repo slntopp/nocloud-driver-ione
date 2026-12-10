@@ -429,6 +429,15 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 	redisKey := fmt.Sprintf("%s-SP-%s", MONITORING_REDIS, sp.Uuid)
 
 	for _, ig := range req.GetGroups() {
+		if req.Scheduled && s.rdb.HExists(ctx, redisKey, ig.GetUuid()).Val() {
+			continue
+		}
+		for _, inst := range ig.GetInstances() {
+			s.settlePendingOps(log, client, ig, inst)
+		}
+	}
+
+	for _, ig := range req.GetGroups() {
 		log.Debug("Monitoring group", zap.String("group", ig.GetUuid()), zap.String("title", ig.GetTitle()))
 		l := log.Named(ig.Uuid)
 
@@ -537,18 +546,7 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 			}
 
 			if inst.GetStatus() != statuspb.NoCloudStatus_DEL && ops.HasVMID(inst) {
-				committed, aerr := client.ApplyPendingOps(ig, inst)
-				if aerr != nil {
-					log.Error("Error applying pending ops", zap.Error(aerr))
-				}
-				if len(committed) > 0 {
-					for i := range committed {
-						billCommittedOp(log, inst, &committed[i], s.HandlePublishRecords)
-					}
-					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Key, ops.AppliedKey, "applied_hash")
-				} else if len(ops.Parse(inst.Data)) > 0 {
-					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Key)
-				}
+				s.settlePendingOps(log, client, ig, inst)
 			}
 
 			cfgAutoStart := cfg["auto_start"].GetBoolValue()
@@ -644,6 +642,30 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 
 	log.Info("Routine Done", zap.String("sp", sp.GetUuid()))
 	return &pb.MonitoringResponse{}, nil
+}
+
+func (s *DriverServiceServer) settlePendingOps(log *zap.Logger, client *one.ONeClient, ig *ipb.InstancesGroup, inst *ipb.Instance) {
+	if inst.GetData() == nil {
+		inst.Data = map[string]*structpb.Value{}
+	}
+	if inst.GetStatus() == statuspb.NoCloudStatus_DEL || !ops.HasVMID(inst) {
+		return
+	}
+	log = log.With(zap.String("instance", inst.GetUuid()))
+	committed, aerr := client.ApplyPendingOps(ig, inst)
+	if aerr != nil {
+		log.Error("Error applying pending ops", zap.Error(aerr))
+	}
+	if len(committed) > 0 {
+		for i := range committed {
+			billCommittedOp(log, inst, &committed[i], s.HandlePublishRecords)
+		}
+		datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Key, ops.AppliedKey, "applied_hash")
+		return
+	}
+	if len(ops.Parse(inst.Data)) > 0 {
+		datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Key)
+	}
 }
 
 func syncLiveVM(log *zap.Logger, client one.IClient, inst *ipb.Instance) bool {
