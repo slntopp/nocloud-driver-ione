@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -9,11 +10,13 @@ import (
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/virtualnetwork"
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	one "github.com/slntopp/nocloud-driver-ione/pkg/driver"
+	"github.com/slntopp/nocloud-driver-ione/pkg/ops"
 	"github.com/slntopp/nocloud-driver-ione/pkg/utils"
 	billingpb "github.com/slntopp/nocloud-proto/billing"
 	ipb "github.com/slntopp/nocloud-proto/instances"
 	stpb "github.com/slntopp/nocloud-proto/states"
 	"github.com/slntopp/nocloud/pkg/nocloud"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -336,5 +339,57 @@ func TestRememberLiveVMInitializesData(t *testing.T) {
 	}
 	if _, ok := inst.Data["vm_name"]; ok {
 		t.Fatal("empty VM name must not be stored")
+	}
+}
+
+func TestBillCommittedOpPricesDiskAndRamPerGB(t *testing.T) {
+	const period int64 = 2592000
+	last := float64(time.Now().Unix() + period)
+	plan := &billingpb.Plan{
+		Resources: []*billingpb.ResourceConf{
+			{Key: "drive_ssd", Kind: billingpb.Kind_PREPAID, Price: 1, Period: period},
+			{Key: "ram", Kind: billingpb.Kind_PREPAID, Price: 1, Period: period},
+			{Key: "cpu", Kind: billingpb.Kind_PREPAID, Price: 1, Period: period},
+		},
+	}
+	cases := []struct {
+		name string
+		op   ops.Op
+		want float64
+	}{
+		{name: "disk", op: ops.Op{Name: ops.Disk, Field: "drive_size", From: 40960, To: 61440}, want: 20},
+		{name: "ram", op: ops.Op{Name: ops.RAM, Field: "ram", From: 2048, To: 4096}, want: 2},
+		{name: "cpu", op: ops.Op{Name: ops.CPU, Field: "cpu", From: 1, To: 2}, want: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got float64
+			var published bool
+			inst := &ipb.Instance{
+				Uuid:        "inst",
+				BillingPlan: plan,
+				Resources: map[string]*structpb.Value{
+					"drive_type": structpb.NewStringValue("SSD"),
+				},
+				Data: map[string]*structpb.Value{
+					"drive_ssd_last_monitoring": structpb.NewNumberValue(last),
+					"ram_last_monitoring":       structpb.NewNumberValue(last),
+					"cpu_last_monitoring":       structpb.NewNumberValue(last),
+				},
+			}
+			billCommittedOp(zap.NewNop(), inst, &tc.op, func(_ context.Context, recs []*billingpb.Record) {
+				published = true
+				if len(recs) != 1 {
+					t.Fatalf("records = %d", len(recs))
+				}
+				got = recs[0].GetTotal()
+			})
+			if !published {
+				t.Fatal("record was not published")
+			}
+			if got != tc.want {
+				t.Fatalf("total = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
