@@ -1503,7 +1503,11 @@ func billCommittedOp(log *zap.Logger, inst *ipb.Instance, op *ops.Op, publish Re
 			return
 		}
 		timeDiff := int64(lastMonitoring.GetNumberValue()) - now
-		total := (float64(timeDiff) / float64(res.GetPeriod())) * (op.To - op.From)
+		delta := op.To - op.From
+		if resName == "ram" || strings.HasPrefix(resName, "drive_") {
+			delta /= 1024
+		}
+		total := (float64(timeDiff) / float64(res.GetPeriod())) * delta
 		total = math.Round(total*100) / 100.0
 		if resName == "ips_public" && op.To != op.From {
 			total /= op.To - op.From
