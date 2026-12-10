@@ -86,9 +86,115 @@ func (c *ONeClient) SnapDelete(snapId, vmid int) error {
 }
 
 func (c *ONeClient) Reinstall(vmid int) error {
-	vm := c.ctrl.VM(vmid)
-	err := vm.RecoverDeleteRecreate()
-	return err
+	return c.deleteVMForRecreate(vmid)
+}
+
+func diskFits(imageMB, diskMB int) error {
+	if imageMB > 0 && diskMB > 0 && imageMB > diskMB {
+		return fmt.Errorf("image needs %d MB, instance disk is %d MB", imageMB, diskMB)
+	}
+	return nil
+}
+
+func (c *ONeClient) ReinstallTemplate(vmid, templateID, diskMB int) error {
+	if templateID <= 0 {
+		return errors.New("template_id is not saved on the instance")
+	}
+	vmTmpl, err := c.GetTemplate(templateID)
+	if err != nil {
+		return err
+	}
+	if pair, err := vmTmpl.Template.GetPair("NOCLOUD_ENABLED"); err == nil && strings.EqualFold(pair.Value, "FALSE") {
+		return errors.New("template is disabled")
+	}
+	disks := vmTmpl.Template.GetDisks()
+	if len(disks) == 0 {
+		return errors.New("template has no disk")
+	}
+	imgID, err := disks[0].GetInt(string(shared.ImageID))
+	if err != nil || imgID <= 0 {
+		return errors.New("template has no image")
+	}
+	img, err := c.GetImage(imgID)
+	if err != nil {
+		return err
+	}
+	if err := diskFits(img.Size, diskMB); err != nil {
+		return err
+	}
+
+	live, err := c.GetVM(vmid)
+	if err != nil {
+		return err
+	}
+	if len(live.Template.GetVectors("SNAPSHOT")) > 0 {
+		return errors.New("delete snapshots before reinstall")
+	}
+	return c.deleteVMForRecreate(vmid)
+}
+
+// terminate-hard, then delete the record. A DONE VM keeps its name and blocks recreate.
+const reinstallIdleTimeout = 15 * time.Minute
+
+func (c *ONeClient) deleteVMForRecreate(vmid int) error {
+	vmc := c.ctrl.VM(vmid)
+	live, err := vmc.Info(true)
+	if err != nil {
+		return err
+	}
+	name := live.Name
+	st, _, err := live.State()
+	if err != nil {
+		return err
+	}
+	if vm.State(st) != vm.Done {
+		if err := vmc.TerminateHard(); err != nil {
+			return err
+		}
+		if err := c.waitVMState(vmid, vm.Done, reinstallIdleTimeout); err != nil {
+			return err
+		}
+	}
+	if err := vmc.RecoverDelete(); err != nil {
+		if actErr := vmc.Action("delete"); actErr != nil {
+			return fmt.Errorf("delete vm: %v; action delete: %w", err, actErr)
+		}
+	}
+	return c.waitVMNameGone(name, reinstallIdleTimeout)
+}
+
+func (c *ONeClient) waitVMState(vmid int, want vm.State, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		st, _, _, lcmStr, err := c.StateVM(vmid)
+		if err != nil {
+			return err
+		}
+		if vm.State(st) == want {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("vm %d stayed in state %d lcm %s", vmid, st, lcmStr)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func (c *ONeClient) waitVMNameGone(name string, timeout time.Duration) error {
+	if name == "" {
+		return errors.New("vm has no name")
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		_, err := c.GetVMByName(name)
+		if err != nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("vm %s is still in the pool", name)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 func (c *ONeClient) Monitoring(vmid int) (*vm.Monitoring, error) {

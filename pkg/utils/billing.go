@@ -44,7 +44,11 @@ func BillingDatePatch(data map[string]*structpb.Value) map[string]*structpb.Valu
 
 func isBillingDateKey(k string) bool {
 	switch k {
-	case "last_monitoring", "next_payment_date", "actual_last_monitoring", "actual_next_payment_date":
+	case "last_monitoring", "next_payment_date", "actual_last_monitoring", "actual_next_payment_date",
+		"payment_dates_gen", "start_period_granted", "start_period_revoked":
+		// Generation and the refund flag travel with the dates. A patch that
+		// omits them looks older than an admin save or a rewind, and the core
+		// then freezes the dates so a renewal never advances.
 		return true
 	default:
 		return strings.HasSuffix(k, "_last_monitoring") || strings.HasSuffix(k, "_next_payment_date")

@@ -504,7 +504,7 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 					if !ops.HasVMID(inst) {
 						continue
 					}
-					delete(inst.Data, ops.Creating)
+					inst.Data[ops.Creating] = structpb.NewBoolValue(false)
 					ops.SetApplied(inst)
 					inst.Data["applied_hash"] = structpb.NewStringValue(inst.GetHash())
 					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Creating, ops.AppliedKey, "applied_hash")
@@ -584,26 +584,21 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 				}
 			} else {
 				log.Debug("Instance active")
-				_ = syncLiveVM(log, client, inst)
-				if !inst.GetData()["creation_notification"].GetBoolValue() {
-					networking, ok := inst.GetState().GetMeta()["networking"]
-					if ok {
-						networkingValue := networking.GetStructValue().AsMap()
-						_, ok := networkingValue["public"].([]interface{})
-						if ok {
-							price := getInstancePrice(inst)
-							go s.HandlePublishEvents(ctx, &epb.Event{
-								Uuid: inst.GetUuid(),
-								Key:  "instance_created",
-								Data: map[string]*structpb.Value{
-									"price": structpb.NewNumberValue(price),
-								},
-							})
-							inst.Data["creation_notification"] = structpb.NewBoolValue(true)
-							datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, "creation_notification")
-						}
-					}
+				// Use the state already stored. syncLiveVM publishes a newer one
+				// after this, and the mailer reads whatever is saved.
+				if instanceReadyForCreationNotice(inst) {
+					price := getInstancePrice(inst)
+					go s.HandlePublishEvents(ctx, &epb.Event{
+						Uuid: inst.GetUuid(),
+						Key:  "instance_created",
+						Data: map[string]*structpb.Value{
+							"price": structpb.NewNumberValue(price),
+						},
+					})
+					inst.Data["creation_notification"] = structpb.NewBoolValue(true)
+					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, "creation_notification")
 				}
+				_ = syncLiveVM(log, client, inst)
 			}
 			instConfig := inst.GetConfig()
 			autoRenew := false
@@ -701,4 +696,27 @@ func rememberLiveVM(inst *ipb.Instance, id int, name string) bool {
 		}
 	}
 	return linked
+}
+
+// instanceReadyForCreationNotice reports whether the activation email can be sent.
+// The decision uses the state already stored on the instance. StatusesClient writes
+// a newer snapshot after this check, and the mailer reads the saved state again.
+func instanceReadyForCreationNotice(inst *ipb.Instance) bool {
+	if inst.GetData()["creation_notification"].GetBoolValue() {
+		return false
+	}
+	if inst.GetState().GetState() != stpb.NoCloudState_RUNNING {
+		return false
+	}
+	public, ok := inst.GetState().GetMeta()["networking"].GetStructValue().AsMap()["public"].([]interface{})
+	if !ok {
+		return false
+	}
+	for _, item := range public {
+		ip, isString := item.(string)
+		if isString && strings.TrimSpace(ip) != "" {
+			return true
+		}
+	}
+	return false
 }
