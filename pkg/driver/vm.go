@@ -293,16 +293,14 @@ func (c *ONeClient) NetworkingVM(id int) (map[string]interface{}, error) {
 			continue
 		}
 
-		switch vnet {
-		case fmt.Sprintf(USER_PUBLIC_VNET_NAME_PATTERN, vm.UID):
+		switch {
+		case vnet == fmt.Sprintf(USER_PUBLIC_VNET_NAME_PATTERN, vm.UID) || strings.HasSuffix(vnet, "pub-vnet"):
 			publicIps = append(publicIps, ip)
-		case fmt.Sprintf(USER_PRIVATE_VNET_NAME_PATTERN, vm.UID):
+		case vnet == fmt.Sprintf(USER_PRIVATE_VNET_NAME_PATTERN, vm.UID) || strings.HasSuffix(vnet, "private-vnet"):
 			privateIps = append(privateIps, ip)
 		default:
-			{
-				c.log.Error("Invalid VNet Name", zap.Any("vnet", vnet))
-				continue
-			}
+			// Storage, SIP and other shared networks are attached on purpose.
+			c.log.Debug("Skipping NIC outside user networks", zap.String("vnet", vnet))
 		}
 	}
 
