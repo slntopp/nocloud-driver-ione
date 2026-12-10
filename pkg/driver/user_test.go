@@ -39,6 +39,24 @@ func init() {
 	}
 }
 
+func TestInstanceForOrphanCheckSkipsDeletedWithoutVM(t *testing.T) {
+	deleted := &pb.Instance{Status: 5, Data: map[string]*structpb.Value{}}
+	live := &pb.Instance{
+		Uuid:   "live",
+		Status: 3,
+		Data: map[string]*structpb.Value{
+			DATA_VM_ID: structpb.NewNumberValue(5833),
+		},
+	}
+	got := instanceForOrphanCheck([]*pb.Instance{deleted, live})
+	if got != live {
+		t.Fatalf("instanceForOrphanCheck() picked %v", got)
+	}
+	if instanceForOrphanCheck([]*pb.Instance{deleted}) != nil {
+		t.Fatal("deleted instance without a VM must not be checked")
+	}
+}
+
 func TestGenerateQuotaFromIGroup(t *testing.T) {
 
 	og_quotas := []string{
