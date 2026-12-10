@@ -27,10 +27,12 @@ import (
 	"github.com/slntopp/nocloud-proto/ansible"
 	epb "github.com/slntopp/nocloud-proto/events"
 
+	onevm "github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	redis "github.com/go-redis/redis/v8"
 	"github.com/slntopp/nocloud-driver-ione/pkg/actions"
 	"github.com/slntopp/nocloud-driver-ione/pkg/datas"
 	one "github.com/slntopp/nocloud-driver-ione/pkg/driver"
+	"github.com/slntopp/nocloud-driver-ione/pkg/ops"
 	"github.com/slntopp/nocloud-driver-ione/pkg/shared"
 	pb "github.com/slntopp/nocloud-proto/drivers/instance/vanilla"
 	ipb "github.com/slntopp/nocloud-proto/instances"
@@ -461,46 +463,57 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 			log.Error("Error Checking Orphan User of Instance Group", zap.String("ig", ig.GetUuid()), zap.Error(err))
 		}
 
-		resp, err := client.CheckInstancesGroup(ig)
-		if err != nil {
-			log.Error("Error Checking Instances Group", zap.String("ig", ig.GetUuid()), zap.Error(err))
-		} else {
-			log.Debug("Check Instances Group Response", zap.Any("resp", resp))
-			datasPublisher := datas.DataPublisher(datas.POST_IG_DATA)
-
-			toBeDeleted := client.HandleDeletedInstances(resp.ToBeDeleted)
-
-			if len(resp.ToBeCreated) > 0 {
-				group := secrets["group"].GetNumberValue()
-
-				data := ig.GetData()
-				if data == nil {
-					data = make(map[string]*structpb.Value)
-					ig.Data = data
-				}
-
-				data, err = s.PrepareService(ctx, sp, ig, client, group)
-				if data != nil {
-					ig.Data = data
-					go datasPublisher(ig.Uuid, ig.Data)
-				}
-				if err != nil {
-					log.Error("Error Preparing Service", zap.Any("group", ig), zap.Error(err))
-					continue
-				}
-
+		var toCreate, toDelete []*ipb.Instance
+		for _, inst := range ig.GetInstances() {
+			if inst.GetData() == nil {
+				inst.Data = map[string]*structpb.Value{}
 			}
-
-			if len(resp.ToBeUpdated) != 0 {
-				go handleUpgradeBilling(log.Named("Upgrade billing"), resp.ToBeUpdated, client, s.HandlePublishRecords, s.HandlePublishEvents)
+			if inst.GetStatus() == statuspb.NoCloudStatus_DEL {
+				if ops.HasVMID(inst) {
+					toDelete = append(toDelete, inst)
+				}
+				continue
 			}
-
-			_ = client.CheckInstancesGroupResponseProcess(resp, ig, int(group), creationBalance)
-			successResp := &one.CheckInstancesGroupResponse{
-				ToBeDeleted: toBeDeleted,
+			if ops.AutoStart(inst) && !ops.HasVMID(inst) {
+				toCreate = append(toCreate, inst)
 			}
-			log.Debug("Events instances", zap.Any("resp", successResp))
-			go handleInstEvents(ctx, successResp, s.HandlePublishEvents)
+		}
+
+		datasPublisher := datas.DataPublisher(datas.POST_IG_DATA)
+		if len(toCreate) > 0 {
+			data := ig.GetData()
+			if data == nil {
+				data = make(map[string]*structpb.Value)
+				ig.Data = data
+			}
+			data, prepErr := s.PrepareService(ctx, sp, ig, client, group)
+			if data != nil {
+				ig.Data = data
+				go datasPublisher(ig.Uuid, ig.Data)
+			}
+			if prepErr != nil {
+				log.Error("Error Preparing Service", zap.Any("group", ig), zap.Error(prepErr))
+			} else {
+				for _, inst := range toCreate {
+					inst.Data[ops.Creating] = structpb.NewBoolValue(true)
+					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Creating)
+				}
+				resp := &one.CheckInstancesGroupResponse{ToBeCreated: toCreate}
+				_ = client.CheckInstancesGroupResponseProcess(resp, ig, int(group), creationBalance)
+				for _, inst := range toCreate {
+					if !ops.HasVMID(inst) {
+						continue
+					}
+					inst.Data[ops.Creating] = structpb.NewBoolValue(false)
+					ops.SetApplied(inst)
+					inst.Data["applied_hash"] = structpb.NewStringValue(inst.GetHash())
+					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Creating, ops.AppliedKey, "applied_hash")
+				}
+			}
+		}
+		if len(toDelete) > 0 {
+			toBeDeleted := client.HandleDeletedInstances(toDelete)
+			go handleInstEvents(ctx, &one.CheckInstancesGroupResponse{ToBeDeleted: toBeDeleted}, s.HandlePublishEvents)
 		}
 
 		igStatus := ig.GetStatus()
@@ -523,6 +536,21 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 				inst.Data = map[string]*structpb.Value{}
 			}
 
+			if inst.GetStatus() != statuspb.NoCloudStatus_DEL && ops.HasVMID(inst) {
+				committed, aerr := client.ApplyPendingOps(ig, inst)
+				if aerr != nil {
+					log.Error("Error applying pending ops", zap.Error(aerr))
+				}
+				if len(committed) > 0 {
+					for i := range committed {
+						billCommittedOp(log, inst, &committed[i], s.HandlePublishRecords)
+					}
+					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Key, ops.AppliedKey, "applied_hash")
+				} else if len(ops.Parse(inst.Data)) > 0 {
+					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, ops.Key)
+				}
+			}
+
 			cfgAutoStart := cfg["auto_start"].GetBoolValue()
 			metaAutoStart := meta["auto_start"].GetBoolValue()
 
@@ -536,25 +564,28 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 				log.Debug("send state", zap.Any("state", inst.State))
 				instStatePublisher(inst.GetUuid(), inst.State)
 			} else if !(metaAutoStart || cfgAutoStart) {
-				log.Debug("Instance pending")
-				if !inst.GetData()["pending_notification"].GetBoolValue() {
-					price := getInstancePrice(inst)
-					go s.HandlePublishEvents(ctx, &epb.Event{
-						Uuid: inst.GetUuid(),
-						Key:  "pending_notification",
-						Data: map[string]*structpb.Value{
-							"price": structpb.NewNumberValue(price),
-						},
-					})
-					inst.Data["pending_notification"] = structpb.NewBoolValue(true)
-					go datas.DataPublisher(datas.POST_INST_DATA)(inst.Uuid, inst.Data)
+				if !syncLiveVM(log, client, inst) {
+					log.Debug("Instance pending")
+					if !inst.GetData()["pending_notification"].GetBoolValue() {
+						price := getInstancePrice(inst)
+						go s.HandlePublishEvents(ctx, &epb.Event{
+							Uuid: inst.GetUuid(),
+							Key:  "pending_notification",
+							Data: map[string]*structpb.Value{
+								"price": structpb.NewNumberValue(price),
+							},
+						})
+						inst.Data["pending_notification"] = structpb.NewBoolValue(true)
+						datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, "pending_notification")
+					}
+					if inst.GetState().GetState() != stpb.NoCloudState_PENDING {
+						datas.StatePublisher(datas.POST_INST_STATE)(inst.GetUuid(), &stpb.State{State: stpb.NoCloudState_PENDING, Meta: map[string]*structpb.Value{}})
+					}
 				}
-				instStatePublisher := datas.StatePublisher(datas.POST_INST_STATE)
-				instDataPublisher := datas.DataPublisher(datas.POST_INST_DATA)
-				instStatePublisher(inst.GetUuid(), &stpb.State{State: stpb.NoCloudState_PENDING, Meta: map[string]*structpb.Value{}})
-				instDataPublisher(inst.GetUuid(), inst.GetData())
 			} else {
 				log.Debug("Instance active")
+				// Use the state already stored. syncLiveVM publishes a newer one
+				// after this, and the mailer reads whatever is saved.
 				if instanceReadyForCreationNotice(inst) {
 					price := getInstancePrice(inst)
 					go s.HandlePublishEvents(ctx, &epb.Event{
@@ -565,13 +596,9 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 						},
 					})
 					inst.Data["creation_notification"] = structpb.NewBoolValue(true)
-					go datas.DataPublisher(datas.POST_INST_DATA)(inst.Uuid, inst.Data)
+					datas.PublishInstanceDataPatch(inst.Uuid, inst.Data, "creation_notification")
 				}
-				_, err = actions.StatusesClient(client, inst, inst.Data, &ipb.InvokeResponse{Result: true})
-				if err != nil {
-					log.Error("Error Monitoring Instance", zap.Any("instance", inst), zap.Error(err))
-				}
-				datas.DataPublisher(datas.POST_INST_DATA)(inst.Uuid, inst.Data)
+				_ = syncLiveVM(log, client, inst)
 			}
 			instConfig := inst.GetConfig()
 			autoRenew := false
@@ -600,22 +627,75 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 		s.rdb.HDel(ctx, redisKey, igKeys...)
 	}
 
-	datasPublisher := datas.DataPublisher(datas.POST_SP_PUBLIC_DATA)
-	statePublisher := datas.StatePublisher(datas.POST_SP_STATE)
-
-	st, pd, err := client.MonitorLocation(sp)
-	if err != nil {
-		log.Error("Error Monitoring Location(ServicesProvider)", zap.String("sp", sp.GetUuid()), zap.Error(err))
-		return &pb.MonitoringResponse{}, nil
+	locKey := fmt.Sprintf("%s-LOC-%s", MONITORING_REDIS, sp.GetUuid())
+	n, _ := s.rdb.Incr(ctx, locKey).Result()
+	if n == 1 || n%12 == 0 {
+		datasPublisher := datas.DataPublisher(datas.POST_SP_PUBLIC_DATA)
+		statePublisher := datas.StatePublisher(datas.POST_SP_STATE)
+		st, pd, locErr := client.MonitorLocation(sp)
+		if locErr != nil {
+			log.Error("Error Monitoring Location(ServicesProvider)", zap.String("sp", sp.GetUuid()), zap.Error(locErr))
+		} else {
+			log.Debug("Location Monitoring", zap.Any("state", st), zap.Any("public_data", pd))
+			go statePublisher(st.Uuid, &stpb.State{State: st.State, Meta: st.Meta})
+			go datasPublisher(pd.Uuid, pd.PublicData)
+		}
 	}
-
-	log.Debug("Location Monitoring", zap.Any("state", st), zap.Any("public_data", pd))
-
-	go statePublisher(st.Uuid, &stpb.State{State: st.State, Meta: st.Meta})
-	go datasPublisher(pd.Uuid, pd.PublicData)
 
 	log.Info("Routine Done", zap.String("sp", sp.GetUuid()))
 	return &pb.MonitoringResponse{}, nil
+}
+
+func syncLiveVM(log *zap.Logger, client one.IClient, inst *ipb.Instance) bool {
+	found, findErr := client.FindVMByInstance(inst)
+	if !vmIsLive(found, findErr) {
+		return false
+	}
+	linked := rememberLiveVM(inst, found.ID, found.Name)
+	if linked {
+		log.Info("Linked instance to existing VM",
+			zap.Int("vmid", found.ID), zap.String("vm_name", found.Name))
+	}
+	_, err := actions.StatusesClient(client, inst, inst.Data, &ipb.InvokeResponse{Result: true})
+	if err != nil {
+		log.Error("Error Monitoring Instance", zap.Any("instance", inst), zap.Error(err))
+	}
+	keys := []string{"ips_history"}
+	if linked {
+		keys = append([]string{"vmid", "vm_name"}, keys...)
+	}
+	datas.PublishInstanceDataPatch(inst.GetUuid(), inst.GetData(), keys...)
+	return true
+}
+
+func vmIsLive(found *onevm.VM, lookupErr error) bool {
+	if lookupErr != nil || found == nil {
+		return false
+	}
+	st, _, err := found.State()
+	if err != nil {
+		// goca (May 2023) rejects newer LCM states; the VM is still there.
+		return true
+	}
+	return st != onevm.Done
+}
+
+func rememberLiveVM(inst *ipb.Instance, id int, name string) bool {
+	if inst.Data == nil {
+		inst.Data = map[string]*structpb.Value{}
+	}
+	linked := false
+	if _, ok := inst.Data["vmid"]; !ok {
+		inst.Data["vmid"] = structpb.NewNumberValue(float64(id))
+		linked = true
+	}
+	if name != "" {
+		if _, ok := inst.Data["vm_name"]; !ok {
+			inst.Data["vm_name"] = structpb.NewStringValue(name)
+			linked = true
+		}
+	}
+	return linked
 }
 
 // instanceReadyForCreationNotice reports whether the activation email can be sent.
