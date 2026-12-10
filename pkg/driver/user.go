@@ -32,6 +32,7 @@ import (
 	"github.com/OpenNebula/one/src/oca/go/src/goca/schemas/vm"
 	pb "github.com/slntopp/nocloud-proto/instances"
 	sppb "github.com/slntopp/nocloud-proto/services_providers"
+	statuspb "github.com/slntopp/nocloud-proto/statuses"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -96,11 +97,18 @@ func (c *ONeClient) CheckOrphanInstanceGroup(instanceGroup *pb.InstancesGroup, u
 		return nil
 	}
 
-	vmid, err := GetVMIDFromData(c, instances[0])
-	vmc := c.ctrl.VM(vmid)
+	// The first instance is often a deleted one without a VM. Nothing to
+	// reassign until some remaining instance actually has a VM.
+	probe := instanceForOrphanCheck(instances)
+	if probe == nil {
+		return nil
+	}
+
+	vmid, err := GetVMIDFromData(c, probe)
 	if err != nil {
 		return status.Error(codes.NotFound, "Can't get VM id by data")
 	}
+	vmc := c.ctrl.VM(vmid)
 
 	vmInfo, err := vmc.Info(true)
 	if err != nil {
@@ -141,11 +149,14 @@ func (c *ONeClient) CheckOrphanInstanceGroup(instanceGroup *pb.InstancesGroup, u
 	}
 
 	for _, inst := range instances {
+		if inst.GetStatus() == statuspb.NoCloudStatus_DEL || !instanceHasVMIdentity(inst) {
+			continue
+		}
 		vmid, err := GetVMIDFromData(c, inst)
-		vmc := c.ctrl.VM(vmid)
 		if err != nil {
 			return status.Error(codes.NotFound, "Can't get VM id by data")
 		}
+		vmc := c.ctrl.VM(vmid)
 
 		vm, err := vmc.Info(true)
 		if err != nil {
@@ -177,12 +188,15 @@ func (c *ONeClient) CheckOrphanInstanceGroup(instanceGroup *pb.InstancesGroup, u
 	}
 
 	for _, inst := range instances {
+		if inst.GetStatus() == statuspb.NoCloudStatus_DEL || !instanceHasVMIdentity(inst) {
+			continue
+		}
 		vmid, err := GetVMIDFromData(c, inst)
-		resources := instanceGroup.Resources
-		vmc := c.ctrl.VM(vmid)
 		if err != nil {
 			return status.Error(codes.NotFound, "Can't get VM id by data")
 		}
+		resources := instanceGroup.Resources
+		vmc := c.ctrl.VM(vmid)
 
 		if err := c.Chown("vm", vmid, newUserID, int(userGroup)); err != nil {
 			return status.Error(codes.Internal, "Can't change ownership of the vm")
@@ -213,6 +227,33 @@ func (c *ONeClient) CheckOrphanInstanceGroup(instanceGroup *pb.InstancesGroup, u
 	instanceGroup.Data["userid"] = structpb.NewNumberValue(float64(newUserID))
 
 	return nil
+}
+
+// instanceForOrphanCheck returns the first instance that still has a VM.
+// Deleted instances and instances that were never created are skipped: the
+// group often keeps those in front of the live VM.
+func instanceForOrphanCheck(instances []*pb.Instance) *pb.Instance {
+	for _, inst := range instances {
+		if inst.GetStatus() == statuspb.NoCloudStatus_DEL || !instanceHasVMIdentity(inst) {
+			continue
+		}
+		return inst
+	}
+	return nil
+}
+
+func instanceHasVMIdentity(inst *pb.Instance) bool {
+	data := inst.GetData()
+	if data == nil {
+		return false
+	}
+	if v, ok := data[DATA_VM_ID]; ok && int(v.GetNumberValue()) > 0 {
+		return true
+	}
+	if v, ok := data[DATA_VM_NAME]; ok && v.GetStringValue() != "" {
+		return true
+	}
+	return false
 }
 
 type VMQuota struct {
