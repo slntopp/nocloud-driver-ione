@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/slntopp/nocloud-driver-ione/pkg/ansible_config"
@@ -64,6 +65,7 @@ type DriverServiceServer struct {
 	ansibleClient        ansible.AnsibleServiceClient
 	ansibleConfig        *ansible_config.AnsibleConfig
 	rdb                  *redis.Client
+	lanes                sync.Map
 }
 
 func NewDriverServiceServer(log *zap.Logger, key []byte, rdb *redis.Client) *DriverServiceServer {
@@ -427,15 +429,8 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 	group := secrets["group"].GetNumberValue()
 
 	redisKey := fmt.Sprintf("%s-SP-%s", MONITORING_REDIS, sp.Uuid)
-
-	for _, ig := range req.GetGroups() {
-		if req.Scheduled && s.rdb.HExists(ctx, redisKey, ig.GetUuid()).Val() {
-			continue
-		}
-		for _, inst := range ig.GetInstances() {
-			s.settlePendingOps(log, client, ig, inst)
-		}
-	}
+	lane := s.trackMonitoring(log, client, sp.GetUuid(), req.GetGroups())
+	defer lane.slow.Add(-1)
 
 	for _, ig := range req.GetGroups() {
 		log.Debug("Monitoring group", zap.String("group", ig.GetUuid()), zap.String("title", ig.GetTitle()))
@@ -545,10 +540,11 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 				inst.Data = map[string]*structpb.Value{}
 			}
 
-			if inst.GetStatus() != statuspb.NoCloudStatus_DEL && ops.HasVMID(inst) {
-				s.settlePendingOps(log, client, ig, inst)
+			release := lane.tryHold(inst)
+			if release == nil {
+				log.Debug("Skip instance while a resource change is running")
+				continue
 			}
-
 			cfgAutoStart := cfg["auto_start"].GetBoolValue()
 			metaAutoStart := meta["auto_start"].GetBoolValue()
 
@@ -616,6 +612,7 @@ func (s *DriverServiceServer) Monitoring(ctx context.Context, req *pb.Monitoring
 			}
 
 			monitoringBalance[ig.GetUuid()] = balance
+			release()
 		}
 	}
 
