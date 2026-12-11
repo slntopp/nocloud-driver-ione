@@ -342,6 +342,9 @@ func Resume(
 	}
 
 	inst.Data["suspended_manually"] = structpb.NewBoolValue(false)
+	// Billing treats a powered-off VM with suspend_time as its own to resume;
+	// left behind, it would undo the owner's next poweroff.
+	delete(inst.Data, "suspend_time")
 
 	go datas.DataPublisher(datas.POST_INST_DATA)(inst.GetUuid(), inst.GetData())
 	// return &ipb.InvokeResponse{Result: true}, nil
