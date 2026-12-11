@@ -154,7 +154,7 @@ func (s *DriverServiceServer) resumeAfterRenew(client one.IClient, inst *ipb.Ins
 		log.Warn("Skip auto-resume after renew: could not get VM state", zap.Int("vmid", vmid), zap.Error(err))
 		return
 	}
-	if state != "SUSPENDED" {
+	if !billingDown(state, data) {
 		return
 	}
 

@@ -110,6 +110,17 @@ type RecordsPublisherFunc func(context.Context, []*billingpb.Record)
 
 type EventsPublisherFunc func(context.Context, *epb.Event)
 
+// billingDown reports whether the VM is down for non-payment. On vCenter a
+// billing suspend can leave the VM in POWEROFF rather than SUSPENDED, so a
+// powered-off VM counts as well when billing suspended it and nobody did by hand.
+func billingDown(state string, data map[string]*structpb.Value) bool {
+	if state == "SUSPENDED" {
+		return true
+	}
+	_, hasSuspendTime := data["suspend_time"]
+	return state == "POWEROFF" && hasSuspendTime && !data["suspended_manually"].GetBoolValue()
+}
+
 func handleNonRegularInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, events EventsPublisherFunc, client *one.ONeClient,
 	i *ipb.Instance, status statuspb.NoCloudStatus, addons map[string]*apb.Addon, sp *sppb.ServicesProvider) {
 	log := logger.Named("NonRegularInstanceBillingHandler").Named(i.GetUuid())
@@ -148,13 +159,16 @@ func handleNonRegularInstanceBilling(logger *zap.Logger, records RecordsPublishe
 			log.Warn("Could not get state for VM ID", zap.Int("vmid", vmid))
 		}
 
-		if now > lastMonitoringValue && state == "SUSPENDED" && !freeze && now >= immune_date_val {
+		down := billingDown(state, data)
+		if now > lastMonitoringValue && down && !freeze && now >= immune_date_val {
 			if _, ok := data["suspend_time"]; !ok {
 				i.Data["suspend_time"] = structpb.NewNumberValue(float64(now))
 			}
-		} else if now > lastMonitoringValue && state != "SUSPENDED" && !freeze && now >= immune_date_val {
+		} else if now > lastMonitoringValue && !down && !freeze && now >= immune_date_val {
 
-			if suspend_rules.SuspendAllowed(sp.GetSuspendRules(), time.Now().UTC()) {
+			if state == "POWEROFF" {
+				log.Debug("Not suspending VM because it is already powered off")
+			} else if suspend_rules.SuspendAllowed(sp.GetSuspendRules(), time.Now().UTC()) {
 				err := client.SuspendVM(vmid)
 				if err != nil {
 					log.Error("Failed to suspend vm", zap.Error(err))
@@ -170,7 +184,7 @@ func handleNonRegularInstanceBilling(logger *zap.Logger, records RecordsPublishe
 				log.Debug("Not suspending VM because it is forbidden by suspend rules")
 			}
 
-		} else if now <= lastMonitoringValue && state == "SUSPENDED" && !freeze {
+		} else if now <= lastMonitoringValue && down && !freeze {
 			_, hasSuspendTime := data["suspend_time"]
 			suspendedManually := data["suspended_manually"].GetBoolValue()
 			if hasSuspendTime || !suspendedManually {
@@ -604,7 +618,7 @@ func handleInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, eve
 	}
 
 	if sum > 0 && sum > *balance {
-		if state != "SUSPENDED" {
+		if state != "SUSPENDED" && state != "POWEROFF" {
 
 			if suspend_rules.SuspendAllowed(sp.GetSuspendRules(), time.Now().UTC()) {
 				if err := client.SuspendVM(vmid); err != nil {
@@ -628,7 +642,7 @@ func handleInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, eve
 	*balance -= sum
 
 	go records(context.Background(), append(resourceRecords, productRecords...))
-	if len(productRecords) != 0 && state != "SUSPENDED" {
+	if len(productRecords) != 0 && !billingDown(state, i.GetData()) {
 		if !first_payment {
 			price := getInstancePrice(i)
 			go events(context.Background(), &epb.Event{
@@ -646,7 +660,7 @@ func handleInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, eve
 		log.Debug("Putting new Records", zap.Any("productRecords", productRecords), zap.Any("resourceRecords", resourceRecords))
 		_, isStatic := i.Data["last_monitoring"]
 		if status == statuspb.NoCloudStatus_SUS && i.GetStatus() != statuspb.NoCloudStatus_DEL && now >= immune_date_val {
-			if (len(productRecords) != 0 || (len(productRecords) == 0 && len(resourceRecords) != 0 && !isStatic)) && state != "SUSPENDED" {
+			if (len(productRecords) != 0 || (len(productRecords) == 0 && len(resourceRecords) != 0 && !isStatic)) && state != "SUSPENDED" && state != "POWEROFF" {
 
 				if suspend_rules.SuspendAllowed(sp.GetSuspendRules(), time.Now().UTC()) {
 					if err := client.SuspendVM(vmid); err != nil {
@@ -665,7 +679,7 @@ func handleInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, eve
 
 			}
 
-			if state == "SUSPENDED" {
+			if billingDown(state, i.GetData()) {
 				if _, ok := i.Data["suspend_time"]; !ok {
 					i.Data["suspend_time"] = structpb.NewNumberValue(float64(time.Now().Unix()))
 				}
@@ -679,7 +693,7 @@ func handleInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, eve
 		} else {
 			_, hasSuspendTime := i.GetData()["suspend_time"]
 			suspendedManually := i.GetData()["suspended_manually"].GetBoolValue()
-			if state == "SUSPENDED" && !i.GetData()["freeze"].GetBoolValue() && (hasSuspendTime || !suspendedManually) {
+			if billingDown(state, i.GetData()) && !i.GetData()["freeze"].GetBoolValue() && (hasSuspendTime || !suspendedManually) {
 				if err := client.ResumeVM(vmid); err != nil {
 					log.Warn("Could not resume VM with VMID", zap.Int("vmid", vmid))
 				} else {
@@ -703,7 +717,7 @@ func handleInstanceBilling(logger *zap.Logger, records RecordsPublisherFunc, eve
 
 		log.Debug("Next payment", zap.Any("p", i.Data["next_payment_date"]))
 
-		if state == "SUSPENDED" && !i.GetData()["suspended_manually"].GetBoolValue() {
+		if billingDown(state, i.GetData()) && !i.GetData()["suspended_manually"].GetBoolValue() {
 			handleSuspendEvent(i, events)
 		} else {
 			handleBillingEvent(i, events)

@@ -272,6 +272,33 @@ func TestVMIsLive(t *testing.T) {
 	}
 }
 
+func TestBillingDown(t *testing.T) {
+	t.Parallel()
+
+	billed := map[string]*structpb.Value{"suspend_time": structpb.NewNumberValue(1795601089)}
+	byHand := map[string]*structpb.Value{
+		"suspend_time":       structpb.NewNumberValue(1795601089),
+		"suspended_manually": structpb.NewBoolValue(true),
+	}
+	cases := []struct {
+		name  string
+		state string
+		data  map[string]*structpb.Value
+		want  bool
+	}{
+		{"suspended", "SUSPENDED", nil, true},
+		{"powered off after billing suspend", "POWEROFF", billed, true},
+		{"powered off by owner", "POWEROFF", nil, false},
+		{"powered off after manual suspend", "POWEROFF", byHand, false},
+		{"running with stale suspend_time", "ACTIVE", billed, false},
+	}
+	for _, c := range cases {
+		if got := billingDown(c.state, c.data); got != c.want {
+			t.Errorf("%s: billingDown = %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
 func TestRememberLiveVMKeepsExistingData(t *testing.T) {
 	t.Parallel()
 
